@@ -4,7 +4,7 @@ repository = "https://thunderstore.io"
 [package]
 namespace = "smrkn"
 name = "AutoFisher"
-versionNumber = "0.1.0"
+versionNumber = "0.1.2"
 description = "Automated fishing for those that don't enjoy the minigame."
 websiteUrl = "https://github.com/csh/lens-island-autofisher"
 
