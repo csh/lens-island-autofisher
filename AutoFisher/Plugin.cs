@@ -4,7 +4,6 @@ using BepInEx.Configuration;
 using Minigame;
 using Minigame.Fishing;
 using UnityEngine;
-using UnityEngine.SceneManagement;
 
 namespace AutoFisher;
 
@@ -12,9 +11,7 @@ namespace AutoFisher;
 public class Plugin : BaseUnityPlugin
 {
     private ConfigEntry<bool> _isEnabled;
-    private bool _inGameScene;
-    private bool _waitingForBite;
-    private bool _eventsSubscribed;
+    private Coroutine _biteMonitor;
     // TODO: Configurable sliding reaction time?
     private const float ReactionTime = 0.1f;
 
@@ -22,50 +19,10 @@ public class Plugin : BaseUnityPlugin
     {
         _isEnabled = Config.Bind("AutoFisher", "Enabled", true, "Enable/disable fishing automation");
 
-        SceneManager.sceneLoaded += OnSceneLoaded;
-    }
-
-    private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
-    {
-        _inGameScene = scene.name is not ("MainMenu" or "LoadingScreen" or "Boot" or "Intro");
-        
-        CleanupAutomation();
-        
-        if (_inGameScene)
-        {
-            SetupAutomation();
-        }
-    }
-
-    private void SetupAutomation()
-    {
-        if (!_isEnabled.Value || _eventsSubscribed) return;
-
-        StartCoroutine(WaitForFishingController());
-    }
-
-    private IEnumerator WaitForFishingController()
-    {
-        yield return new WaitUntil(() => FishingController.Instance);
-
-        if (_eventsSubscribed) yield break;
-
-        Logger.LogDebug("FishingController instance found, subscribing to events");
-        
+        // These events are static, so they outlive each FishingController. Subscribe one time only.
+        // A duplicate handler calls Reel() twice for each crit, and the game counts the second call as a fail.
         FishingController.GameStateChange += HandleStateChange;
         FishingController.IndicateFishingCrit += HandleFishingCrit;
-        _eventsSubscribed = true;
-    }
-
-    private void CleanupAutomation()
-    {
-        _waitingForBite = false;
-        if (_eventsSubscribed && FishingController.Instance != null)
-        {
-            FishingController.GameStateChange -= HandleStateChange;
-            FishingController.IndicateFishingCrit -= HandleFishingCrit;
-        }
-        _eventsSubscribed = false;
     }
 
     private void HandleStateChange(MinigameState state)
@@ -79,15 +36,14 @@ public class Plugin : BaseUnityPlugin
                 break;
                 
             case MinigameState.Pregame:
-                if (_waitingForBite) break;
-                Logger.LogDebug("Fishing pregame state - player needs to click when fish bites");
-                _waitingForBite = true;
-                StartCoroutine(MonitorForBite());
+                if (!_isEnabled.Value) break;
+                Logger.LogDebug("Fishing pregame state - waiting for a bite");
+                if (_biteMonitor != null) StopCoroutine(_biteMonitor);
+                _biteMonitor = StartCoroutine(MonitorForBite());
                 break;
                 
             case MinigameState.Active:
                 Logger.LogDebug("Fishing minigame active - automation ready");
-                _waitingForBite = false;
                 break;
                 
             case MinigameState.Win:
@@ -110,16 +66,13 @@ public class Plugin : BaseUnityPlugin
     
     private IEnumerator MonitorForBite()
     {
-        if (_waitingForBite == false) yield break;
-        
-        while (_waitingForBite && FishingController.GameState == MinigameState.Pregame)
+        while (FishingController.Instance && FishingController.GameState == MinigameState.Pregame)
         {
             var activeRod = FishingRod.ActiveRod;
             if (activeRod?.line?.state == FishingLineBehaviour.LineState.Biting)
             {
                 Logger.LogInfo("Bite detected, starting minigame!");
                 FishingController.Instance.hooked = true;
-                _waitingForBite = false;
                 yield break;
             }
         
@@ -146,10 +99,25 @@ public class Plugin : BaseUnityPlugin
     private IEnumerator DelayedResponse()
     {
         yield return new WaitForSeconds(ReactionTime);
-        if (FishingController.GameState == MinigameState.Active)
+        if (CanReel())
         {
             SimulatePlayerInput();
         }
+        else
+        {
+            Logger.LogDebug("Skipping reel, the crit window is closed or already used");
+        }
+    }
+
+    // The game counts a reel as a fail outside a good window, or after an attempt in the same window.
+    private static bool CanReel()
+    {
+        var controller = FishingController.Instance;
+        return controller
+               && FishingController.GameState == MinigameState.Active
+               && FishingController.CurrentRelativeTime == 0
+               && FishingController.CurrentCrit?.Type == FishingPattern.FishingCritType.Good
+               && !controller.attemptMade;
     }
 
     private void SimulatePlayerInput()
@@ -174,7 +142,7 @@ public class Plugin : BaseUnityPlugin
 
     private void OnDestroy()
     {
-        SceneManager.sceneLoaded -= OnSceneLoaded;
-        CleanupAutomation();
+        FishingController.GameStateChange -= HandleStateChange;
+        FishingController.IndicateFishingCrit -= HandleFishingCrit;
     }
 }
